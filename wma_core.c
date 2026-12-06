@@ -11,6 +11,62 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Reading straight from the file the app already opened (a "file descriptor").
+ * Opening "/proc/self/fd/N" again would ask Android for permission a second time, and Android
+ * refuses that for files it doesn't count as music (.ape, .wv, .tta ...) picked in a folder. */
+typedef struct {
+    int fd;
+    AVIOContext *pb;
+} FdInput;
+
+static int fd_read(void *opaque, uint8_t *buf, int size) {
+    FdInput *in = opaque;
+    ssize_t n = read(in->fd, buf, (size_t)size);
+    if (n == 0) return AVERROR_EOF;
+    if (n < 0) return AVERROR(errno);
+    return (int)n;
+}
+
+static int64_t fd_seek(void *opaque, int64_t offset, int whence) {
+    FdInput *in = opaque;
+    if (whence & AVSEEK_SIZE) {
+        struct stat st;
+        return fstat(in->fd, &st) == 0 ? (int64_t)st.st_size : AVERROR(errno);
+    }
+    whence &= ~AVSEEK_FORCE;
+    off_t r = lseek(in->fd, (off_t)offset, whence);
+    return r < 0 ? AVERROR(errno) : (int64_t)r;
+}
+
+/* Opens the input from a path (fd < 0) or from an open file descriptor. */
+static int open_input(AVFormatContext **fmt, const char *path, int fd, FdInput *in) {
+    in->fd = -1;
+    in->pb = NULL;
+    if (fd < 0) return avformat_open_input(fmt, path, NULL, NULL);
+    in->fd = fd;
+    if (lseek(fd, 0, SEEK_SET) < 0) return AVERROR(errno);
+    unsigned char *buf = av_malloc(65536);
+    if (!buf) return AVERROR(ENOMEM);
+    in->pb = avio_alloc_context(buf, 65536, 0, in, fd_read, NULL, fd_seek);
+    if (!in->pb) { av_free(buf); return AVERROR(ENOMEM); }
+    *fmt = avformat_alloc_context();
+    if (!*fmt) return AVERROR(ENOMEM);
+    (*fmt)->pb = in->pb;
+    (*fmt)->flags |= AVFMT_FLAG_CUSTOM_IO;
+    return avformat_open_input(fmt, NULL, NULL, NULL); /* frees *fmt on failure */
+}
+
+static void close_input(AVFormatContext **fmt, FdInput *in) {
+    avformat_close_input(fmt);
+    if (in->pb) {
+        av_freep(&in->pb->buffer);
+        avio_context_free(&in->pb);
+    }
+}
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = v & 255; p[1] = v >> 8; }
 static void put32(uint8_t *p, uint32_t v) {
@@ -83,7 +139,7 @@ static int is_wma(enum AVCodecID id) {
 /* 2 = this library knows the extra formats (APE, WavPack, DSD...) and writes 24-bit files. */
 int wma_abilities(void) { return 2; }
 
-int wma_decode_to_wav(const char *in_path, const char *out_path) {
+static int decode_to_wav(const char *in_path, int in_fd, const char *out_path) {
     int ret = -1;
     AVFormatContext *fmt = NULL;
     AVCodecContext *ctx = NULL;
@@ -97,7 +153,8 @@ int wma_decode_to_wav(const char *in_path, const char *out_path) {
 
     av_log_set_level(AV_LOG_QUIET);
 
-    if (avformat_open_input(&fmt, in_path, NULL, NULL) < 0) { ret = -2; goto done; }
+    FdInput input;
+    if (open_input(&fmt, in_path, in_fd, &input) < 0) { ret = -2; goto done; }
     if (avformat_find_stream_info(fmt, NULL) < 0) { ret = -3; goto done; }
     int si = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
     if (si < 0) { ret = -4; goto done; }
@@ -196,20 +253,24 @@ done:
     av_packet_free(&pkt);
     swr_free(&swr);
     avcodec_free_context(&ctx);
-    avformat_close_input(&fmt);
+    close_input(&fmt, &input);
     return ret;
 }
+
+int wma_decode_to_wav(const char *in_path, const char *out_path) { return decode_to_wav(in_path, -1, out_path); }
+int wma_decode_fd_to_wav(int fd, const char *out_path) { return decode_to_wav(NULL, fd, out_path); }
 
 static const char *tag(AVFormatContext *fmt, const char *key) {
     const AVDictionaryEntry *e = av_dict_get(fmt->metadata, key, NULL, 0);
     return e && e->value ? e->value : "";
 }
 
-int wma_probe(const char *in_path, char *out, int out_size) {
+static int probe(const char *in_path, int in_fd, char *out, int out_size) {
     AVFormatContext *fmt = NULL;
     av_log_set_level(AV_LOG_QUIET);
-    if (avformat_open_input(&fmt, in_path, NULL, NULL) < 0) return -2;
-    if (avformat_find_stream_info(fmt, NULL) < 0) { avformat_close_input(&fmt); return -3; }
+    FdInput input;
+    if (open_input(&fmt, in_path, in_fd, &input) < 0) { close_input(&fmt, &input); return -2; }
+    if (avformat_find_stream_info(fmt, NULL) < 0) { close_input(&fmt, &input); return -3; }
     long long ms = 0;
     if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) ms = fmt->duration / 1000;
     const char *year = tag(fmt, "date");
@@ -217,7 +278,10 @@ int wma_probe(const char *in_path, char *out, int out_size) {
     int n = snprintf(out, (size_t)out_size, "%lld\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
                      ms, tag(fmt, "title"), tag(fmt, "artist"), tag(fmt, "album"), track, year,
                      tag(fmt, "genre"), tag(fmt, "album_artist"));
-    avformat_close_input(&fmt);
+    close_input(&fmt, &input);
     if (n < 0 || n >= out_size) return -4;
     return n;
 }
+
+int wma_probe(const char *in_path, char *out, int out_size) { return probe(in_path, -1, out, out_size); }
+int wma_probe_fd(int fd, char *out, int out_size) { return probe(NULL, fd, out, out_size); }
