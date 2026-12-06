@@ -1,5 +1,5 @@
-/* Audivra WMA helper.
- * Uses FFmpeg (LGPL 2.1+) libraries built with ONLY the ASF reader and the WMA decoders.
+/* Audivra audio helper (WMA, APE, WavPack, Musepack, TTA, TAK, DSD, AIFF).
+ * Uses FFmpeg (LGPL 2.1+) libraries built with ONLY the readers and decoders listed in ffmpeg_flags.sh.
  * See README.md for the license notice and build recipe. */
 #include "wma_core.h"
 
@@ -17,7 +17,9 @@ static void put32(uint8_t *p, uint32_t v) {
     p[0] = v & 255; p[1] = (v >> 8) & 255; p[2] = (v >> 16) & 255; p[3] = v >> 24;
 }
 
-static void make_header(uint8_t h[44], int channels, int rate, uint32_t data_bytes) {
+/* bits is 16 or 24. */
+static void make_header(uint8_t h[44], int channels, int rate, int bits, uint32_t data_bytes) {
+    int bytes = bits / 8;
     memcpy(h, "RIFF", 4);
     put32(h + 4, 36 + data_bytes);
     memcpy(h + 8, "WAVEfmt ", 8);
@@ -25,33 +27,61 @@ static void make_header(uint8_t h[44], int channels, int rate, uint32_t data_byt
     put16(h + 20, 1); /* PCM */
     put16(h + 22, (uint16_t)channels);
     put32(h + 24, (uint32_t)rate);
-    put32(h + 28, (uint32_t)(rate * channels * 2));
-    put16(h + 32, (uint16_t)(channels * 2));
-    put16(h + 34, 16);
+    put32(h + 28, (uint32_t)(rate * channels * bytes));
+    put16(h + 32, (uint16_t)(channels * bytes));
+    put16(h + 34, (uint16_t)bits);
     memcpy(h + 36, "data", 4);
     put32(h + 40, data_bytes);
 }
 
-/* Converts one decoded frame (or NULL to flush) and appends it to the file. */
-static int write_converted(SwrContext *swr, const AVFrame *frame, int out_channels,
+/* Converts one decoded frame (or NULL to flush) and appends it to the file.
+ * For 24-bit output the resampler makes 32-bit samples and the top 3 bytes are kept. */
+static int write_converted(SwrContext *swr, const AVFrame *frame, int out_channels, int bits,
                            uint8_t **buf, int *buf_samples, FILE *out, uint64_t *total) {
     int in_samples = frame ? frame->nb_samples : 0;
     int max_out = swr_get_out_samples(swr, in_samples);
     if (max_out < 0) return max_out;
+    int work = bits == 24 ? 4 : 2;
     if (max_out > *buf_samples) {
         av_freep(buf);
-        *buf = av_malloc((size_t)max_out * out_channels * 2);
+        *buf = av_malloc((size_t)max_out * out_channels * work);
         if (!*buf) return AVERROR(ENOMEM);
         *buf_samples = max_out;
     }
     int got = swr_convert(swr, buf, max_out,
                           frame ? (const uint8_t **)frame->extended_data : NULL, in_samples);
     if (got < 0) return got;
-    size_t bytes = (size_t)got * out_channels * 2;
+    size_t n = (size_t)got * out_channels;
+    size_t bytes;
+    if (bits == 24) {
+        uint8_t *p = *buf;
+        for (size_t i = 0; i < n; i++) { /* little endian: drop the lowest byte, in place */
+            p[i * 3] = p[i * 4 + 1];
+            p[i * 3 + 1] = p[i * 4 + 2];
+            p[i * 3 + 2] = p[i * 4 + 3];
+        }
+        bytes = n * 3;
+    } else {
+        bytes = n * 2;
+    }
     if (bytes && fwrite(*buf, 1, bytes, out) != bytes) return -1;
     *total += bytes;
     return 0;
 }
+
+static int is_dsd(enum AVCodecID id) {
+    return id == AV_CODEC_ID_DSD_LSBF || id == AV_CODEC_ID_DSD_MSBF ||
+           id == AV_CODEC_ID_DSD_LSBF_PLANAR || id == AV_CODEC_ID_DSD_MSBF_PLANAR ||
+           id == AV_CODEC_ID_DST;
+}
+
+static int is_wma(enum AVCodecID id) {
+    return id == AV_CODEC_ID_WMAV1 || id == AV_CODEC_ID_WMAV2 || id == AV_CODEC_ID_WMAPRO ||
+           id == AV_CODEC_ID_WMAVOICE;
+}
+
+/* 2 = this library knows the extra formats (APE, WavPack, DSD...) and writes 24-bit files. */
+int wma_abilities(void) { return 2; }
 
 int wma_decode_to_wav(const char *in_path, const char *out_path) {
     int ret = -1;
@@ -80,18 +110,31 @@ int wma_decode_to_wav(const char *in_path, const char *out_path) {
 
     int in_channels = ctx->ch_layout.nb_channels;
     if (in_channels <= 0) { ret = -8; goto done; }
-    AVChannelLayout in_layout;
+    AVChannelLayout in_layout = { 0 }; /* must start empty: copy() frees what was there */
     if (ctx->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
         av_channel_layout_default(&in_layout, in_channels);
     } else {
         av_channel_layout_copy(&in_layout, &ctx->ch_layout);
     }
     int out_channels = in_channels >= 2 ? 2 : 1;
-    AVChannelLayout out_layout;
+    AVChannelLayout out_layout = { 0 };
     av_channel_layout_default(&out_layout, out_channels);
     int rate = ctx->sample_rate;
+    if (rate <= 0) { ret = -8; goto done; }
+    enum AVCodecID cid = st->codecpar->codec_id;
+    int dsd = is_dsd(cid);
+    /* DSD arrives here at 1/8 of its bit rate (352.8 kHz for DSD64): bring it to 88.2 kHz. */
+    int out_rate = rate;
+    if (dsd) while (out_rate > 96000) out_rate /= 2;
+    /* Hi-res sources keep 24 bits (lossy WMA stays 16-bit). */
+    int src_bits = ctx->bits_per_raw_sample > 0 ? ctx->bits_per_raw_sample : st->codecpar->bits_per_raw_sample;
+    int wide_fmt = ctx->sample_fmt == AV_SAMPLE_FMT_S32 || ctx->sample_fmt == AV_SAMPLE_FMT_S32P ||
+                   ctx->sample_fmt == AV_SAMPLE_FMT_FLT || ctx->sample_fmt == AV_SAMPLE_FMT_FLTP ||
+                   ctx->sample_fmt == AV_SAMPLE_FMT_DBL || ctx->sample_fmt == AV_SAMPLE_FMT_DBLP;
+    int bits = (dsd || src_bits > 16 || (wide_fmt && !is_wma(cid) && cid != AV_CODEC_ID_MUSEPACK7 &&
+                cid != AV_CODEC_ID_MUSEPACK8)) ? 24 : 16;
 
-    if (swr_alloc_set_opts2(&swr, &out_layout, AV_SAMPLE_FMT_S16, rate,
+    if (swr_alloc_set_opts2(&swr, &out_layout, bits == 24 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_S16, out_rate,
                             &in_layout, ctx->sample_fmt, rate, 0, NULL) < 0 || swr_init(swr) < 0) {
         av_channel_layout_uninit(&in_layout);
         av_channel_layout_uninit(&out_layout);
@@ -104,7 +147,7 @@ int wma_decode_to_wav(const char *in_path, const char *out_path) {
     out = fopen(out_path, "wb");
     if (!out) { ret = -10; goto done; }
     uint8_t header[44];
-    make_header(header, out_channels, rate, 0);
+    make_header(header, out_channels, out_rate, bits, 0);
     if (fwrite(header, 1, 44, out) != 44) { ret = -11; goto done; }
 
     pkt = av_packet_alloc();
@@ -127,20 +170,20 @@ int wma_decode_to_wav(const char *in_path, const char *out_path) {
             int r = avcodec_receive_frame(ctx, frame);
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
             if (r < 0) break; /* a damaged frame: skip it and keep going */
-            int w = write_converted(swr, frame, out_channels, &buf, &buf_samples, out, &total);
+            int w = write_converted(swr, frame, out_channels, bits, &buf, &buf_samples, out, &total);
             av_frame_unref(frame);
             if (w < 0) { ret = -13; goto done; }
         }
         if (draining) break;
     }
     /* flush whatever the resampler still holds */
-    if (write_converted(swr, NULL, out_channels, &buf, &buf_samples, out, &total) < 0) {
+    if (write_converted(swr, NULL, out_channels, bits, &buf, &buf_samples, out, &total) < 0) {
         ret = -14;
         goto done;
     }
     if (total == 0) { ret = -15; goto done; } /* nothing decoded (protected or unsupported file) */
 
-    make_header(header, out_channels, rate, (uint32_t)(total > 0xFFFFFFF0u ? 0xFFFFFFF0u : total));
+    make_header(header, out_channels, out_rate, bits, (uint32_t)(total > 0xFFFFFFDBu ? 0xFFFFFFDBu : total) /* 36 + size must still fit in 32 bits */);
     fflush(out);
     if (fseek(out, 0, SEEK_SET) != 0 || fwrite(header, 1, 44, out) != 44) { ret = -16; goto done; }
     ret = 0;

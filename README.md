@@ -1,9 +1,11 @@
-# Audivra WMA library
+# Audivra audio library
 
-A tiny audio library that lets Audivra play Windows Media Audio (.wma) files.
+A small audio library that lets Anvil (Audivra) play formats Android can't play by itself:
+Windows Media Audio (.wma), Monkey's Audio (.ape), WavPack (.wv), Musepack (.mpc), True Audio (.tta),
+TAK (.tak), DSD (.dsf, .dff) and AIFF (.aif, .aiff).
 
-It is built from [FFmpeg](https://ffmpeg.org) (version 7.1) with **only** the ASF file reader and the
-WMA decoders (WMA 1, WMA 2, WMA Pro, WMA Lossless, WMA Voice) switched on. Everything else is off.
+It is built from [FFmpeg](https://ffmpeg.org) (version 7.1) with **only** the file readers and decoders
+for those formats switched on (see `ffmpeg_flags.sh`). Everything else is off.
 
 ## License
 

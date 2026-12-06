@@ -26,3 +26,8 @@ JNIEXPORT jbyteArray JNICALL Java_audivra_wma_WmaNative_probe(JNIEnv *env, jclas
     (*env)->SetByteArrayRegion(env, arr, 0, n, (const jbyte *)buf);
     return arr;
 }
+
+/* Which version of the library this is (older builds don't have this function at all). */
+JNIEXPORT jint JNICALL Java_audivra_wma_WmaNative_abilities(JNIEnv *env, jclass cls) {
+    return wma_abilities();
+}
